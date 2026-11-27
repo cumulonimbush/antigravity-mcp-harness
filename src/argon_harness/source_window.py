@@ -6,6 +6,11 @@ Enforces workspace boundary (`cwd`) so stdlib or external system files are not l
 from pathlib import Path
 
 
+def adaptive_radius(total_errors: int, single_radius: int = 4, multi_radius: int = 2) -> int:
+    """Use a wider source window (+/-4) for single-site errors and compact (+/-2) for cascades."""
+    return single_radius if total_errors == 1 else multi_radius
+
+
 def fetch_source_window(
     file_path: str, line_num: int, cwd: Path, radius: int = 2, allow_outside_cwd: bool = False
 ) -> str:

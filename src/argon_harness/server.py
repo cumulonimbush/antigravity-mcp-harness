@@ -14,40 +14,18 @@ ENGINE = ExecutionEngine()
 MCP_TOOLS = [
     {
         "name": "exec_bounded",
-        "description": (
-            "Execute a shell/build/test command with automatic compiler/test compaction, "
-            "source code context injection, and prefix-cache normalization. "
-            "ALWAYS prefer this over standard bash to save context tokens."
-        ),
+        "description": "Run bounded build/test command with compaction, source context, and loop break.",
         "inputSchema": {
             "type": "object",
             "properties": {
-                "command": {
-                    "type": "string",
-                    "description": "Shell command (e.g., 'cargo check', 'pytest', 'python -m unittest').",
-                },
-                "workdir": {
-                    "type": "string",
-                    "description": "Optional directory to switch into and persist.",
-                },
-                "max_errors": {
-                    "type": "integer",
-                    "description": "Max root errors to return (default: 3).",
-                    "default": 3,
-                },
-                "timeout": {
-                    "type": "integer",
-                    "description": "Timeout in seconds (default: 90).",
-                    "default": 90,
-                },
+                "command": {"type": "string"},
+                "workdir": {"type": "string"},
+                "max_errors": {"type": "integer", "default": 3},
+                "timeout": {"type": "integer", "default": 90},
                 "lang": {
                     "type": "string",
                     "enum": ["auto", "rust", "cpp", "python", "raw"],
                     "default": "auto",
-                    "description": (
-                        "Diagnostic compaction profile ('auto' detects from command/output; "
-                        "'raw' disables compaction)."
-                    ),
                 },
             },
             "required": ["command"],
@@ -55,31 +33,31 @@ MCP_TOOLS = [
     },
     {
         "name": "inspect_raw_log",
-        "description": (
-            "Search or slice the unpruned raw log of the last executed command without spawning a shell."
-        ),
+        "description": "Grep or tail last command raw log.",
         "inputSchema": {
             "type": "object",
             "properties": {
-                "grep_pattern": {
-                    "type": "string",
-                    "description": "Regex pattern to filter lines from the last raw log.",
-                },
-                "tail_lines": {
-                    "type": "integer",
-                    "description": "Number of lines from the end of the log (default: 40).",
-                    "default": 40,
-                },
+                "grep_pattern": {"type": "string"},
+                "tail_lines": {"type": "integer", "default": 40},
             },
         },
     },
 ]
 
 
-def handle_rpc(msg: Dict[str, Any], engine: ExecutionEngine = ENGINE) -> Optional[Dict[str, Any]]:
+def handle_rpc(msg: Any, engine: ExecutionEngine = ENGINE) -> Optional[Dict[str, Any]]:
+    if not isinstance(msg, dict):
+        return {
+            "jsonrpc": "2.0",
+            "id": None,
+            "error": {"code": -32600, "message": "Invalid Request"},
+        }
+
     method = msg.get("method")
     msg_id = msg.get("id")
     params = msg.get("params", {})
+    if not isinstance(params, dict):
+        params = {}
 
     if method == "initialize":
         return {
@@ -98,15 +76,28 @@ def handle_rpc(msg: Dict[str, Any], engine: ExecutionEngine = ENGINE) -> Optiona
     elif method == "tools/call":
         name = params.get("name")
         args = params.get("arguments", {})
+        if not isinstance(args, dict):
+            return {
+                "jsonrpc": "2.0",
+                "id": msg_id,
+                "result": {
+                    "content": [{"type": "text", "text": "[HARNESS ERROR] Invalid arguments object."}],
+                    "isError": True,
+                },
+            }
         try:
             if name == "exec_bounded":
-                out = engine.execute(
-                    command=args["command"],
-                    workdir=args.get("workdir"),
-                    max_errors=int(args.get("max_errors", 3)),
-                    timeout_sec=int(args.get("timeout", 90)),
-                    lang=str(args.get("lang", "auto")),
-                )
+                cmd = args.get("command")
+                if not isinstance(cmd, str):
+                    out = "[HARNESS ERROR] Missing or non-string 'command' parameter."
+                else:
+                    out = engine.execute(
+                        command=cmd,
+                        workdir=args.get("workdir"),
+                        max_errors=int(args.get("max_errors", 3)),
+                        timeout_sec=int(args.get("timeout", 90)),
+                        lang=str(args.get("lang", "auto")),
+                    )
             elif name == "inspect_raw_log":
                 out = engine.inspect_raw_log(
                     grep_pattern=args.get("grep_pattern"),
@@ -139,16 +130,27 @@ def handle_rpc(msg: Dict[str, Any], engine: ExecutionEngine = ENGINE) -> Optiona
 
 def main() -> None:
     if hasattr(sys.stdin, "reconfigure"):
-        sys.stdin.reconfigure(encoding="utf-8")
+        sys.stdin.reconfigure(encoding="utf-8", errors="replace")
     if hasattr(sys.stdout, "reconfigure"):
-        sys.stdout.reconfigure(encoding="utf-8", newline="\n")
+        sys.stdout.reconfigure(encoding="utf-8", errors="replace", newline="\n")
 
     for line in sys.stdin:
         line = line.strip()
         if not line:
             continue
         try:
-            req = json.loads(line)
+            try:
+                req = json.loads(line)
+            except json.JSONDecodeError as parse_err:
+                err_resp = {
+                    "jsonrpc": "2.0",
+                    "id": None,
+                    "error": {"code": -32700, "message": f"Parse error: {parse_err.msg}"},
+                }
+                sys.stdout.write(json.dumps(err_resp) + "\n")
+                sys.stdout.flush()
+                continue
+
             resp = handle_rpc(req)
             if resp is not None:
                 sys.stdout.write(json.dumps(resp) + "\n")

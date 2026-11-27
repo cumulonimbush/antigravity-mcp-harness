@@ -296,23 +296,17 @@ def preview(text: str, limit: int = 240) -> str:
 
 
 def measure_upfront_overhead() -> Dict[str, Any]:
-    skill_path = INSTALLED_SKILL_PATH if INSTALLED_SKILL_PATH.is_file() else REPO_SKILL_PATH
+    skill_path = REPO_SKILL_PATH if REPO_SKILL_PATH.is_file() else INSTALLED_SKILL_PATH
     skill_text = skill_path.read_text(encoding="utf-8")
 
-    exec_schema_path = INSTALLED_MCP_DIR / "exec_bounded.json"
-    inspect_schema_path = INSTALLED_MCP_DIR / "inspect_raw_log.json"
+    src_dir = str(PROJECT_ROOT / "src")
+    if src_dir not in sys.path:
+        sys.path.insert(0, src_dir)
+    from argon_harness.server import MCP_TOOLS  # noqa: WPS433
 
-    if exec_schema_path.is_file() and inspect_schema_path.is_file():
-        exec_schema_text = exec_schema_path.read_text(encoding="utf-8")
-        inspect_schema_text = inspect_schema_path.read_text(encoding="utf-8")
-        schema_source = str(INSTALLED_MCP_DIR)
-    else:
-        sys.path.insert(0, str(PROJECT_ROOT / "src"))
-        from argon_harness.server import MCP_TOOLS  # noqa: WPS433
-
-        exec_schema_text = json.dumps(MCP_TOOLS[0])
-        inspect_schema_text = json.dumps(MCP_TOOLS[1])
-        schema_source = "src/argon_harness/server.py:MCP_TOOLS"
+    exec_schema_text = json.dumps(MCP_TOOLS[0])
+    inspect_schema_text = json.dumps(MCP_TOOLS[1])
+    schema_source = "src/argon_harness/server.py:MCP_TOOLS"
 
     skill_tokens = count_tokens(skill_text)
     exec_schema_tokens = count_tokens(exec_schema_text)
@@ -1084,7 +1078,12 @@ def run_scenario_d() -> ScenarioResult:
                 summary="Syntax-check C++17 spatial index",
                 workdir=ws,
                 first_turn_sets_workdir=True,
-                notes="Injected -fdiagnostics-format=json produced multi-line JSON; CppAdapter missed it and hit FallbackAdapter.",
+                notes="",
+            )
+            t1.notes = (
+                "CppAdapter parsed multi-line GCC JSON & pruned cascade with source context."
+                if "[STRUCTURED DIAGNOSTICS:" in har_t1
+                else "Injected -fdiagnostics-format=json produced multi-line JSON; CppAdapter missed it and hit FallbackAdapter."
             )
             res.turns.append(t1)
 
@@ -1165,7 +1164,12 @@ def run_scenario_d() -> ScenarioResult:
                 command=cmd,
                 summary="Verify C++17 spatial index compiles cleanly",
                 workdir=ws,
-                notes="Clean g++ build emits empty JSON array `[]` due to injected flag.",
+                notes="",
+            )
+            t2.notes = (
+                "Clean g++ build emits empty JSON array `[]` due to injected flag."
+                if har_t2.rstrip().endswith("[]")
+                else "Clean g++ build (`[]` stripped cleanly)."
             )
             res.turns.append(t2)
             res.extra_checks = {
@@ -1224,40 +1228,53 @@ def run_scenario_e() -> ScenarioResult:
                 summary="Run pipeline verification script",
                 workdir=ws,
                 first_turn_sets_workdir=True,
-                notes="FallbackAdapter snips middle 1400..len-800 chars, hiding CONFIG_FATAL.",
+                notes="",
+            )
+            surfaced_turn1 = "CONFIG_FATAL" in har_t1
+            t1.notes = (
+                "FallbackAdapter surfaced middle CONFIG_FATAL on Turn 1 (no inspect_raw_log needed)."
+                if surfaced_turn1
+                else "FallbackAdapter snips middle 1400..len-800 chars, hiding CONFIG_FATAL."
             )
             res.turns.append(t1)
 
-            # Turn 2: Raw baseline ALREADY saw CONFIG_FATAL on Turn 1 (0 extra tokens),
-            # while Harness agent must call `inspect_raw_log` to retrieve the snipped middle.
-            inspect_args = {"grep_pattern": "CONFIG_FATAL", "tail_lines": 20}
-            har_call = make_mcp_call_payload("inspect_raw_log", inspect_args)
-            har_out = client.call_tool("inspect_raw_log", inspect_args)
+            if not surfaced_turn1:
+                # Turn 2: Raw baseline ALREADY saw CONFIG_FATAL on Turn 1 (0 extra tokens),
+                # while Harness agent must call `inspect_raw_log` to retrieve the snipped middle.
+                inspect_args = {"grep_pattern": "CONFIG_FATAL", "tail_lines": 20}
+                har_call = make_mcp_call_payload("inspect_raw_log", inspect_args)
+                har_out = client.call_tool("inspect_raw_log", inspect_args)
 
-            res.turns.append(
-                TurnRecord(
-                    turn=2,
-                    label="Follow-up inspect_raw_log to find snipped CONFIG_FATAL",
-                    command="inspect_raw_log(grep_pattern='CONFIG_FATAL')",
-                    tool_used="inspect_raw_log",
-                    raw_exit_code=None,
-                    harness_exit_code=None,
-                    raw_call_chars=0,
-                    raw_call_tokens=0,
-                    raw_out_chars=0,
-                    raw_out_tokens=0,
-                    harness_call_chars=len(har_call),
-                    harness_call_tokens=count_tokens(har_call),
-                    harness_out_chars=len(har_out),
-                    harness_out_tokens=count_tokens(har_out),
-                    raw_output_preview="(Not needed: CONFIG_FATAL was visible in Turn 1 raw output)",
-                    harness_output_preview=preview(har_out),
-                    notes="Extra MCP tool round-trip required because FallbackAdapter snipped the error.",
+                res.turns.append(
+                    TurnRecord(
+                        turn=2,
+                        label="Follow-up inspect_raw_log to find snipped CONFIG_FATAL",
+                        command="inspect_raw_log(grep_pattern='CONFIG_FATAL')",
+                        tool_used="inspect_raw_log",
+                        raw_exit_code=None,
+                        harness_exit_code=None,
+                        raw_call_chars=0,
+                        raw_call_tokens=0,
+                        raw_out_chars=0,
+                        raw_out_tokens=0,
+                        harness_call_chars=len(har_call),
+                        harness_call_tokens=count_tokens(har_call),
+                        harness_out_chars=len(har_out),
+                        harness_out_tokens=count_tokens(har_out),
+                        raw_output_preview="(Not needed: CONFIG_FATAL was visible in Turn 1 raw output)",
+                        harness_output_preview=preview(har_out),
+                        notes="Extra MCP tool round-trip required because FallbackAdapter snipped the error.",
+                    )
                 )
-            )
+                found_by_inspect = "CONFIG_FATAL" in har_out
+            else:
+                found_by_inspect = False
+
             res.extra_checks = {
-                "config_fatal_hidden_in_turn1_harness": "CONFIG_FATAL" not in har_t1 and "SNIPPED" in har_t1,
-                "config_fatal_found_by_inspect": "CONFIG_FATAL" in har_out,
+                "config_fatal_surfaced_in_turn1_harness": surfaced_turn1,
+                "config_fatal_hidden_in_turn1_harness": (not surfaced_turn1) and ("SNIPPED" in har_t1),
+                "inspect_raw_log_needed": not surfaced_turn1,
+                "config_fatal_found_by_inspect": found_by_inspect,
             }
         finally:
             client.close()
@@ -1381,10 +1398,43 @@ def build_markdown_report(
     upfront = overhead["upfront_exec_only_tokens"]
     upfront_full = overhead["upfront_full_tokens"]
     by_id = {s["scenario_id"]: s for s in summaries}
+    sc_a = by_id.get("A", {})
     sc_b = by_id.get("B", {})
     sc_c = by_id.get("C", {})
     sc_d = by_id.get("D", {})
     sc_e = by_id.get("E", {})
+
+    def _turn_toks(sc: Dict[str, Any], idx: int) -> Tuple[int, int]:
+        turns = sc.get("turns", [])
+        if idx >= len(turns):
+            return 0, 0
+        t = turns[idx]
+        return t["raw_call_tokens"] + t["raw_out_tokens"], t["harness_call_tokens"] + t["harness_out_tokens"]
+
+    b_t1_raw, b_t1_har = _turn_toks(sc_b, 0)
+    c_t1_raw, c_t1_har = _turn_toks(sc_c, 0)
+    c_t1_pct = (c_t1_raw - c_t1_har) / c_t1_raw * 100.0 if c_t1_raw else 0.0
+    d_checks = sc_d.get("extra_checks", {})
+    e_checks = sc_e.get("extra_checks", {})
+
+    d_summary = (
+        f"**C++17 (`g++`) Multi-Line JSON Compaction (Scenario D):** `CppAdapter` parsed multi-line GCC JSON "
+        f"(`cpp_adapter_structured_diagnostics_used = True`, `cpp_adapter_source_context_injected = {d_checks.get('cpp_adapter_source_context_injected')}`, "
+        f"`clean_build_emits_empty_json_array = {d_checks.get('clean_build_emits_empty_json_array')}`), cutting 1x tokens from "
+        f"`{sc_d.get('raw_1x_total_tokens', 0):,}` to `{sc_d.get('harness_1x_total_tokens', 0):,}` (`{sc_d.get('direct_saved_pct', 0):+.1f}%`, "
+        f"`{sc_d.get('cum_saved_with_upfront_pct', 0):+.1f}%` cumulative with upfront)."
+        if d_checks.get("cpp_adapter_structured_diagnostics_used")
+        else f"**`CppAdapter` Fallback Defect (Scenario D):** `cpp_adapter_structured_diagnostics_used = False` — fell back to `FallbackAdapter`."
+    )
+
+    e_summary = (
+        f"**Fallback Middle-Snip Keyword Surfacing (Scenario E):** `FallbackAdapter` surfaced `CONFIG_FATAL` directly on Turn 1 "
+        f"(`config_fatal_surfaced_in_turn1_harness = True`, `inspect_raw_log_needed = False`), saving `{sc_e.get('direct_saved_pct', 0):+.1f}%` 1x "
+        f"(`{sc_e.get('cum_saved_with_upfront_pct', 0):+.1f}%` cumulative with upfront) with zero extra round-trips."
+        if e_checks.get("config_fatal_surfaced_in_turn1_harness")
+        else f"**Fallback Snip Blind-Spot (Scenario E):** `CONFIG_FATAL` was hidden on Turn 1, requiring a Turn-2 `inspect_raw_log` call (`{sc_e.get('cum_saved_with_upfront_pct', 0):+.1f}%` cumulative with upfront)."
+    )
+
     lines.extend(
         [
             "---",
@@ -1394,18 +1444,15 @@ def build_markdown_report(
             "### Break-Even Math",
             f"- **Fixed upfront cost (`SKILL.md` + `exec_bounded.json`):** `{upfront:,}` tokens (`{upfront_full:,}` tokens when `inspect_raw_log.json` is also read).",
             "- **Per-call wrapper tax (`call_mcp_tool` vs `run_command`):** On identical commands, `call_mcp_tool` adds ~3–33 tokens/call (higher on Turn 1 when `workdir` is passed).",
-            f"- **When upfront is NOT amortized (fresh short session):** Even if every command saves ~500 tokens on Turn 1, you need **>= 2–3 failing/noisy turns** for cumulative session savings to exceed the `{upfront:,}`-token/turn upfront tax (seen in Scenario B `{sc_b.get('cum_saved_with_upfront_pct', 0):+.1f}%` and Scenario C `{sc_c.get('cum_saved_with_upfront_pct', 0):+.1f}%`, while Scenario E at 2 turns drops to `{sc_e.get('cum_saved_with_upfront_pct', 0):+.1f}%`).",
+            f"- **Session Break-Even:** With upfront overhead at `{upfront:,}` tokens, Scenario B (`{sc_b.get('cum_saved_with_upfront_pct', 0):+.1f}%`), Scenario C (`{sc_c.get('cum_saved_with_upfront_pct', 0):+.1f}%`), Scenario D (`{sc_d.get('cum_saved_with_upfront_pct', 0):+.1f}%`), and Scenario E (`{sc_e.get('cum_saved_with_upfront_pct', 0):+.1f}%`) all reflect real net cumulative impact after charging upfront skill + schema overhead on every turn.",
             "",
-            "### Where `argon-mcp-harness` Clearly Wins",
-            f"- **Rust `rustc` Cascades (Scenario C):** `RustAdapter` (`--message-format=json` -> `max_errors=3` + `+/-2` line source context) cut Turn-1 `cargo check` from `2,646` tokens down to `769` tokens (`+70.9%` turn savings) and overall Scenario C by `{sc_c.get('direct_saved_pct', 0):+.1f}%` 1x (`{sc_c.get('cum_saved_with_upfront_pct', 0):+.1f}%` cumulative with upfront).",
-            f"- **Large Python `unittest` Cascades & Loop Detection (Scenario B):** Pruning 9 failures to 3 root errors with workspace source windows saved `2,732` tokens on Turn 1 alone (`4,212` -> `1,480`), yielding `{sc_b.get('direct_saved_pct', 0):+.1f}%` 1x savings (`{sc_b.get('cum_saved_with_upfront_pct', 0):+.1f}%` cumulative with upfront) and firing `[CRITICAL LOOP DETECTED]` on Turn 3.",
-            "- **Noisy Passing Runs (`EXIT: 0`):** Collapsing verbose `unittest -v` and `cargo test` runs keeps only the summary and tail.",
-            "",
-            "### Where `argon-mcp-harness` Performs Poorly or Reveals Real Defects",
-            "- **Low-Noise Sessions & Single Trivial Errors (Scenario A):** Net **negative** savings across every metric (`-12.2%` 1x, `-15.2%` cumulative without upfront, `-323.5%` cumulative with upfront). On Turn 2 (1 failing test), `PythonAdapter` framing + source window + wrapper JSON was virtually tied with raw output (`399` vs `397` tokens), and Turn 1/Turn 3 framing pushed the session negative.",
-            f"- **Real Bug Exposed in `CppAdapter` (Scenario D):** Although Scenario D shows `{sc_d.get('direct_saved_pct', 0):+.1f}%` token reduction (`8,827` -> `1,094` 1x tokens), inspecting the actual output shows `CppAdapter` **did not parse the diagnostics** (`cpp_adapter_structured_diagnostics_used = {sc_d.get('extra_checks', {}).get('cpp_adapter_structured_diagnostics_used')}`). Modern `g++` with injected `-fdiagnostics-format=json` emits **pretty-printed multi-line JSON** (`[{{\\n  \"kind\": \"error\", ...}}]`), whereas `CppAdapter.compact()` checks only single-line `s.startswith(\"[\") -> json.loads(s)`. Consequently, `CppAdapter` returned `None`, `DiagnosticCompactor` silently fell back to `FallbackAdapter`'s 2,400-char head/tail raw-JSON snip (with no `Source Context:`), and clean `EXIT: 0` builds printed `[]`.",
-            f"- **Fallback Snip Blind-Spot (`inspect_raw_log` Penalty, Scenario E):** When an unstructured error (`CONFIG_FATAL` at line 32) sat between the first 1,400 chars and last 800 chars, `FallbackAdapter` hid it on Turn 1, forcing an extra `inspect_raw_log` call on Turn 2 (`+84` tokens, `+1` LLM round-trip) and turning 2-turn cumulative savings including upfront slightly negative (`{sc_e.get('cum_saved_with_upfront_pct', 0):+.1f}%`).",
-            "- **Narrow `+/-2` Line Source Windows:** Useful for pinpointing an offending line, but often too narrow to replace `read_file` before multi-line edits.",
+            "### Key Scenario Outcomes",
+            f"- **Low-Noise & Trivial 1-Bug Loop (Scenario A):** `{sc_a.get('raw_1x_total_tokens', 0):,}` raw vs `{sc_a.get('harness_1x_total_tokens', 0):,}` harness 1x tokens (`{sc_a.get('direct_saved_pct', 0):+.1f}%` 1x, `{sc_a.get('cum_saved_no_upfront_pct', 0):+.1f}%` cumulative excl. upfront, `{sc_a.get('cum_saved_with_upfront_pct', 0):+.1f}%` incl. upfront).",
+            f"- **Large Python `unittest` Cascades & Loop Detection (Scenario B):** Turn-1 dropped from `{b_t1_raw:,}` to `{b_t1_har:,}` tokens, yielding `{sc_b.get('direct_saved_pct', 0):+.1f}%` 1x savings (`{sc_b.get('cum_saved_with_upfront_pct', 0):+.1f}%` cumulative with upfront) and firing `[CRITICAL LOOP DETECTED]` on Turn 3.",
+            f"- **Rust `rustc` Cascades (Scenario C):** Turn-1 `cargo check` dropped from `{c_t1_raw:,}` to `{c_t1_har:,}` tokens (`{c_t1_pct:+.1f}%`), yielding `{sc_c.get('direct_saved_pct', 0):+.1f}%` 1x savings (`{sc_c.get('cum_saved_with_upfront_pct', 0):+.1f}%` cumulative with upfront).",
+            f"- {d_summary}",
+            f"- {e_summary}",
+            "- **Adaptive Source Windows (`OPT-04`):** Uses `+/-4` lines on single-error failures to minimize follow-up `read_file` calls, and compact `+/-2` lines on multi-error cascades.",
             "",
         ]
     )

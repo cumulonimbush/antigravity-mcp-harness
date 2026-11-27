@@ -9,11 +9,38 @@ import os
 import re
 import signal
 import subprocess
+import tempfile
 from pathlib import Path
 from typing import Any, Dict, List, Optional
 
 from .adapters import DiagnosticCompactor
 from .normalizer import normalize_for_cache
+
+EMPTY_JSON_ARRAY_REGEX = re.compile(r"^\s*\[\s*\]\s*$")
+DASH_SEPARATOR_REGEX = re.compile(r"^-{20,}$")
+
+NATIVE_CRASH_CODES: Dict[int, str] = {
+    -11: "SIGSEGV (Segmentation fault)",
+    139: "SIGSEGV (Segmentation fault)",
+    -6: "SIGABRT (Abort)",
+    134: "SIGABRT (Abort)",
+    -8: "SIGFPE (Floating point exception)",
+    136: "SIGFPE (Floating point exception)",
+    -4: "SIGILL (Illegal instruction)",
+    132: "SIGILL (Illegal instruction)",
+    -7: "SIGBUS (Bus error)",
+    135: "SIGBUS (Bus error)",
+    3221225477: "Access Violation (0xC0000005)",
+    -1073741819: "Access Violation (0xC0000005)",
+    3221225725: "Stack Overflow (0xC00000FD)",
+    -1073741571: "Stack Overflow (0xC00000FD)",
+    3221225620: "Integer Divide by Zero (0xC0000094)",
+    -1073741676: "Integer Divide by Zero (0xC0000094)",
+    3221225501: "Illegal Instruction (0xC000001D)",
+    -1073741795: "Illegal Instruction (0xC000001D)",
+    3221226505: "Stack Buffer Overrun (0xC0000409)",
+    -1073740791: "Stack Buffer Overrun (0xC0000409)",
+}
 
 
 class ExecutionEngine:
@@ -30,8 +57,11 @@ class ExecutionEngine:
             return primary
         except OSError:
             fallback = Path.home() / ".gemini" / "logs" / "argon_last_run.log"
-            fallback.parent.mkdir(parents=True, exist_ok=True)
-            return fallback
+            try:
+                fallback.parent.mkdir(parents=True, exist_ok=True)
+                return fallback
+            except OSError:
+                return Path(tempfile.gettempdir()) / "argon_last_run.log"
 
     def execute(
         self,
@@ -125,11 +155,21 @@ class ExecutionEngine:
                     pass
 
         log_file = self._write_raw_log(actual_cmd, proc.returncode, raw_out, raw_err)
-        header = f"[EXIT: {proc.returncode}] [CWD: {self.cwd}]"
+        cwd_label = self.cwd.name or str(self.cwd)
+        header = f"[EXIT: {proc.returncode}] [CWD: {cwd_label}]"
 
         if proc.returncode == 0:
             self.last_error_hash = None
-            return self._format_success(header, raw_out, raw_err)
+            return self._format_success(
+                header,
+                raw_out,
+                raw_err,
+                strip_empty_json=("-fdiagnostics-format=json" in actual_cmd),
+            )
+
+        crash_desc = self._detect_native_crash(proc.returncode, raw_err)
+        if crash_desc:
+            header = f"{header} [NATIVE CRASH: {crash_desc}]"
 
         compacted = compactor.parse_and_compact(command, raw_out, raw_err)
         compacted_norm = normalize_for_cache(compacted)
@@ -144,7 +184,12 @@ class ExecutionEngine:
         self.last_error_hash = current_hash
 
         total_bytes = len(raw_out) + len(raw_err)
-        return f"{header}{loop_banner}\n{compacted}\n[Raw log saved: {log_file} ({total_bytes} bytes)]"
+        was_truncated = any(
+            m in compacted for m in ("SNIPPED", "suppressed", "pruned", "omitted")
+        ) or (total_bytes >= 600 and len(compacted) < total_bytes)
+        if was_truncated:
+            return f"{header}{loop_banner}\n{compacted}\n[Raw log: {log_file.name} ({total_bytes}B)]"
+        return f"{header}{loop_banner}\n{compacted}"
 
     def inspect_raw_log(
         self, grep_pattern: Optional[str] = None, tail_lines: int = 40
@@ -180,12 +225,39 @@ class ExecutionEngine:
             return val.decode("utf-8", errors="replace")
         return str(val)
 
-    def _format_success(self, header: str, raw_out: str, raw_err: str) -> str:
+    @staticmethod
+    def _is_empty_json_diag(text: str) -> bool:
+        return bool(EMPTY_JSON_ARRAY_REGEX.match(text))
+
+    @staticmethod
+    def _detect_native_crash(returncode: int, raw_err: str) -> Optional[str]:
+        if returncode in NATIVE_CRASH_CODES:
+            return NATIVE_CRASH_CODES[returncode]
+        m = re.search(
+            r"^(?:Fatal Python error|Windows fatal exception):\s*([^\r\n]+)",
+            raw_err,
+            re.MULTILINE,
+        )
+        if m:
+            return m.group(1).strip()
+        return None
+
+    def _format_success(
+        self,
+        header: str,
+        raw_out: str,
+        raw_err: str,
+        strip_empty_json: bool = False,
+    ) -> str:
+        # BUG-08: Strip empty GCC JSON diagnostic payloads (`[]` / `[\n]`) on clean builds
+        eff_err = "" if self._is_empty_json_diag(raw_err) else raw_err
+        eff_out = "" if (strip_empty_json and self._is_empty_json_diag(raw_out)) else raw_out
+
         summary = ""
-        combined_lines = (raw_out + "\n" + raw_err).splitlines()
+        combined_lines = (eff_out + "\n" + eff_err).splitlines()
         for line in reversed(combined_lines):
             s = line.strip()
-            if not s or s.startswith('{"reason":'):
+            if not s or s.startswith('{"reason":') or s == "[]":
                 continue
             if any(
                 k in s
@@ -196,13 +268,21 @@ class ExecutionEngine:
 
         # Collect non-JSON stdout lines (and stderr if stdout is empty, e.g., unittest)
         clean_out_lines = [
-            l for l in raw_out.splitlines() if l.strip() and not l.strip().startswith('{"reason":')
+            l
+            for l in eff_out.splitlines()
+            if l.strip()
+            and not l.strip().startswith('{"reason":')
+            and not DASH_SEPARATOR_REGEX.match(l.strip())
+            and not (strip_empty_json and l.strip() == "[]")
         ]
         if not clean_out_lines and not summary.startswith(" -> Finished"):
             clean_out_lines = [
                 l
-                for l in raw_err.splitlines()
-                if l.strip() and not l.strip().startswith(("Compiling ", "Checking ", "Downloading "))
+                for l in eff_err.splitlines()
+                if l.strip()
+                and l.strip() != "[]"
+                and not DASH_SEPARATOR_REGEX.match(l.strip())
+                and not l.strip().startswith(("Compiling ", "Checking ", "Downloading "))
             ]
 
         if not clean_out_lines:
@@ -230,9 +310,14 @@ class ExecutionEngine:
             log_file.write_text(content, encoding="utf-8")
         except OSError:
             fallback = Path.home() / ".gemini" / "logs" / "argon_last_run.log"
-            fallback.parent.mkdir(parents=True, exist_ok=True)
-            fallback.write_text(content, encoding="utf-8")
-            log_file = fallback
+            try:
+                fallback.parent.mkdir(parents=True, exist_ok=True)
+                fallback.write_text(content, encoding="utf-8")
+                log_file = fallback
+            except OSError:
+                tmp_fallback = Path(tempfile.gettempdir()) / "argon_last_run.log"
+                tmp_fallback.write_text(content, encoding="utf-8")
+                log_file = tmp_fallback
         self.last_log_file = log_file
         return log_file
 
